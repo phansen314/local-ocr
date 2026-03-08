@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Output files
+*.json
+
+# Receipts (PDFs may contain sensitive data)
+receipts/
+*.pdf
+
+# OS
+.DS_Store
+Thumbs.db
