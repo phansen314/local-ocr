@@ -12,6 +12,7 @@ Requirements:
 Usage:
   python receipt_ocr.py ~/receipts/
   python receipt_ocr.py ~/receipts/single_receipt.pdf
+  python receipt_ocr.py ~/receipts/receipt.webp
   python receipt_ocr.py ~/receipts/ --output ~/receipt_json/
   python receipt_ocr.py ~/receipts/ --dpi 200
 """
@@ -29,32 +30,38 @@ from pathlib import Path
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 MODEL = "llama3.2-vision:11b"
 DPI = 300
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
 
-PROMPT = """You are a receipt OCR assistant. Extract the following fields from this receipt image and return ONLY valid JSON with no markdown formatting, no explanation, and no extra text.
-
-Use null for any field you cannot confidently read.
-
-{
-  "vendor": {
-    "name": null,
-    "address": null,
-    "phone": null
-  },
-  "date": null,
-  "time": null,
-  "subtotal": null,
-  "tax": null,
-  "tip": null,
-  "total": null,
-  "payment_method": null,
-  "currency": "USD"
-}
-
-Rules:
+PROMPT = """Extract all receipt fields from this image.
 - date format: YYYY-MM-DD
 - time format: HH:MM (24h)
 - all monetary values as numbers, no dollar signs
-- payment_method: "cash", "credit", "debit", "other", or null"""
+- payment_method: "cash", "credit", "debit", "other", or null
+- use null for any field you cannot confidently read"""
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "vendor": {
+            "type": "object",
+            "properties": {
+                "name":    {"type": ["string", "null"]},
+                "address": {"type": ["string", "null"]},
+                "phone":   {"type": ["string", "null"]},
+            },
+            "required": ["name", "address", "phone"],
+        },
+        "date":           {"type": ["string", "null"]},
+        "time":           {"type": ["string", "null"]},
+        "subtotal":       {"type": ["number", "null"]},
+        "tax":            {"type": ["number", "null"]},
+        "tip":            {"type": ["number", "null"]},
+        "total":          {"type": ["number", "null"]},
+        "payment_method": {"type": ["string", "null"]},
+        "currency":       {"type": ["string", "null"]},
+    },
+    "required": ["vendor", "date", "time", "subtotal", "tax", "tip", "total", "payment_method", "currency"],
+}
 
 
 def pdf_to_png(pdf_path: Path, dpi: int) -> Path:
@@ -87,6 +94,7 @@ def call_ollama(image_b64: str) -> dict:
     payload = json.dumps({
         "model": MODEL,
         "stream": False,
+        "format": SCHEMA,
         "messages": [
             {
                 "role": "user",
@@ -112,45 +120,46 @@ def call_ollama(image_b64: str) -> dict:
 
     raw_text = data.get("message", {}).get("content", "").strip()
 
-    # Strip markdown fences if the model wraps its output
-    if raw_text.startswith("```"):
-        raw_text = raw_text.split("\n", 1)[-1]
-    if raw_text.endswith("```"):
-        raw_text = raw_text.rsplit("```", 1)[0]
-    raw_text = raw_text.strip()
-
     try:
         return json.loads(raw_text)
     except json.JSONDecodeError:
         return {"_raw_response": raw_text, "_parse_error": "Model did not return valid JSON"}
 
 
-def process_receipt(pdf_path: Path, output_dir: Path, dpi: int) -> None:
-    """Full pipeline for a single receipt PDF."""
-    print(f"  Converting {pdf_path.name} to PNG @ {dpi} DPI...")
-    png_path = pdf_to_png(pdf_path, dpi)
+def process_receipt(input_path: Path, output_dir: Path, dpi: int) -> None:
+    """Full pipeline for a single receipt (PDF or image)."""
+    is_pdf = input_path.suffix.lower() == ".pdf"
+
+    if is_pdf:
+        print(f"  Converting {input_path.name} to PNG @ {dpi} DPI...")
+        image_path = pdf_to_png(input_path, dpi)
+        cleanup = True
+    else:
+        image_path = input_path
+        cleanup = False
 
     try:
         print(f"  Sending to {MODEL}...")
-        image_b64 = encode_image(png_path)
+        image_b64 = encode_image(image_path)
         result = call_ollama(image_b64)
 
         # Add source metadata
-        result["_source_file"] = pdf_path.name
+        result["_source_file"] = input_path.name
 
-        output_file = output_dir / f"{pdf_path.stem}.json"
+        output_file = output_dir / f"{input_path.stem}.json"
         output_file.write_text(json.dumps(result, indent=2))
 
         if "_parse_error" in result:
-            print(f"  Warning: {pdf_path.name} — model returned non-JSON (saved raw response)")
+            print(f"  Warning: {input_path.name} — model returned non-JSON (saved raw response)")
         else:
             vendor = result.get("vendor", {}).get("name") or "unknown vendor"
             total = result.get("total")
             total_str = f"${total}" if total is not None else "unknown total"
-            print(f"  OK {pdf_path.name} -> {vendor}, {total_str}")
+            print(f"  OK {input_path.name} -> {vendor}, {total_str}")
 
     finally:
-        png_path.unlink(missing_ok=True)
+        if cleanup:
+            image_path.unlink(missing_ok=True)
 
 
 def main():
@@ -162,34 +171,37 @@ def main():
                         help=f"DPI for PDF rendering (default: {DPI})")
     args = parser.parse_args()
 
-    # Gather PDF files
+    # Gather input files (PDFs and images)
     if args.input.is_file():
-        pdfs = [args.input]
+        receipts = [args.input]
     elif args.input.is_dir():
-        pdfs = sorted(args.input.glob("*.pdf"))
+        receipts = sorted(
+            p for p in args.input.iterdir()
+            if p.suffix.lower() in {".pdf"} | IMAGE_EXTENSIONS
+        )
     else:
         print(f"Error: {args.input} is not a valid file or directory", file=sys.stderr)
         sys.exit(1)
 
-    if not pdfs:
-        print(f"No PDF files found in {args.input}", file=sys.stderr)
+    if not receipts:
+        print(f"No PDF or image files found in {args.input}", file=sys.stderr)
         sys.exit(1)
 
     # Set output directory
     output_dir = args.output or (args.input if args.input.is_dir() else args.input.parent)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Processing {len(pdfs)} receipt(s)...\n")
+    print(f"Processing {len(receipts)} receipt(s)...\n")
 
     succeeded = 0
     failed = 0
 
-    for pdf in pdfs:
+    for receipt in receipts:
         try:
-            process_receipt(pdf, output_dir, args.dpi)
+            process_receipt(receipt, output_dir, args.dpi)
             succeeded += 1
         except Exception as e:
-            print(f"  FAIL {pdf.name} — {e}")
+            print(f"  FAIL {receipt.name} — {e}")
             failed += 1
         print()
 
